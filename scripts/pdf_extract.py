@@ -201,6 +201,39 @@ def page_body_size(rows, default=10.0):
     return c.most_common(1)[0][0] if c else default
 
 
+def caption_rows(rows, page_width=600, body_size=10.0):
+    """图表/表格页里可翻译的说明文字（脚注、图注、正文段落、小标题）
+
+    保留条件（任一）：
+      - 句子特征：以 . ! ? : 结尾，或 >= 10 词
+      - 标题特征：字号大于正文，或整行加粗
+    排除：同行的多个分散标签（表头/图例）、数字占比高的数据行、过短行。
+    """
+    out = []
+    for r in rows:
+        # 连续文本行才算说明文字；同一行多个分散标签是图形的一部分
+        if len(row_cells(r, gap=page_width * 0.08)) > 1:
+            continue
+        text = row_text(r).strip()
+        if len(text) < 25:
+            continue
+        toks = text.split()
+        numish = sum(1 for t in toks
+                     if re.fullmatch(r'[\d.,%()$+-]+|[AU]?\$[\d.,bnm]*', t))
+        # 公式行（图表页里的算式）保留原文，交给 verbatim 渲染
+        if math_symbol_count(text) >= 3:
+            out.append(r)
+            continue
+        if numish / len(toks) > 0.25 or is_numeric(text):
+            continue
+        big = max(s.size for s in r) >= body_size + 1.5
+        bold = all(s.bold for s in r)
+        sentence = bool(re.search(r'[.!?:]$', text)) or len(toks) >= 10
+        if sentence or big or bold:
+            out.append(r)
+    return out
+
+
 def para_style(rows, body_size, page_w):
     """段落样式：字号档位 / 加粗 / 对齐"""
     size = max(s.size for r in rows for s in r)
@@ -288,7 +321,7 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
                 chapter_pattern: str = None, heading_delta: float = 2.0,
                 scan_min_chars: int = 20, no_merge: bool = False,
                 translate_type: str = 'chinese_only', output: str = '',
-                page_dpi: int = 150, legacy_blocks: bool = False):
+                page_dpi: int = 150, table_mode: str = 'image', legacy_blocks: bool = False):
     """入口：提取 PDF → workdir（chapters/ + paragraphs.json + meta.json 等）"""
     import fitz
 
@@ -370,7 +403,7 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
     img_count = 0
     for pno in range(doc.page_count):
         rows = clean_rows(doc[pno])
-        rows = drop_running_heads(rows, headers, footers)
+        rows = drop_running_heads(rows, headers, footers, doc[pno].rect.height)
         page_rows[pno] = rows
         chars = sum(len(s.text) for r in rows for s in r)
         if chars < scan_min_chars:
@@ -451,6 +484,25 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
                 ch["blocks"].append({"t": "figure", "file": fn, "page": pno + 1,
                                      "reason": info.get("reason", "chart")})
                 n_figures += 1
+                # 图表整页保真，但页面上的脚注/说明文字仍翻译
+                caps = caption_rows(page_rows[pno], doc[pno].rect.width,
+                                    page_body_size(page_rows[pno], body_size))
+                if caps:
+                    emit_prose(ch, pno, caps)
+                prev_para = None
+                continue
+            if kind == 'table' and table_mode == 'image':
+                # 用户设定：财务表格保留原文图片，脚注/说明文字翻译
+                fn = f"pages/page_{pno + 1:03d}.png"
+                render_page_png(doc[pno], workdir / fn, page_rows[pno], dpi=page_dpi)
+                ch["blocks"].append({"t": "figure", "file": fn, "page": pno + 1,
+                                     "reason": "table"})
+                n_figures += 1
+                n_tables += 1
+                caps = caption_rows(page_rows[pno], doc[pno].rect.width,
+                                    page_body_size(page_rows[pno], body_size))
+                if caps:
+                    emit_prose(ch, pno, caps)
                 prev_para = None
                 continue
             if kind == 'table':
@@ -472,9 +524,22 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
                 prev_para = None
                 continue
             if kind == 'toc':
-                for idx, it in enumerate(info["items"]):
-                    ch["blocks"].append({"t": "toc_item", "title": it["title"],
-                                         "page": it["page"]})
+                # 目录页常混有正文（如公司简介）：按行顺序输出，目录行→toc_item，
+                # 其余行→正文段落，避免整页只留目录而丢正文
+                from pdf_layout import parse_toc_row
+                buf = []
+                for r in page_rows[pno]:
+                    got = parse_toc_row(row_text(r))
+                    if got:
+                        if buf:
+                            emit_prose(ch, pno, buf)
+                            buf = []
+                        ch["blocks"].append({"t": "toc_item", "title": got[0],
+                                             "page": got[1]})
+                    else:
+                        buf.append(r)
+                if buf:
+                    emit_prose(ch, pno, buf)
                 prev_para = None
                 continue
             # prose：先放页内嵌图（按 y），再段落（图文相对顺序由 y 近似）
@@ -533,6 +598,7 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
         "verbatim_paragraphs": n_verbatim,
         "content_images": img_count, "scan_pages": scan_count,
         "tables_kept": n_tables, "figure_pages": n_figures,
+        "table_mode": table_mode,
         "page_types": dict(kinds),
         "total_words": total_words, "est_batches": est_batches,
         "pdf_layout": "v1",
@@ -548,6 +614,7 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
         "verbatim_paragraphs": n_verbatim,
         "content_images": img_count, "scan_pages": scan_count,
         "tables_kept": n_tables, "figure_pages": n_figures,
+        "table_mode": table_mode,
         "page_types": dict(kinds),
         "total_words": total_words, "est_batches": est_batches,
         "workdir": str(workdir),
@@ -571,9 +638,12 @@ if __name__ == '__main__':
                     help='整页文本少于该字符数判定为扫描页，默认 20')
     ap.add_argument('--page-dpi', type=int, default=150,
                     help='图表页整页渲染分辨率，默认 150')
+    ap.add_argument('--table-mode', choices=['image', 'rebuild'], default='image',
+                    help='数据表处理：image=整页原图保真（默认，脚注翻译）；rebuild=重建 HTML 表格')
     ap.add_argument('--no-merge', action='store_true', help='禁用跨页段落合并')
     ap.add_argument('--type', choices=['bilingual', 'chinese_only'],
                     default='chinese_only')
     a = ap.parse_args()
     extract_pdf(a.input, a.workdir, a.chapters, a.chapter_pattern, a.heading_delta,
-                a.scan_min_chars, a.no_merge, a.type, page_dpi=a.page_dpi)
+                a.scan_min_chars, a.no_merge, a.type, page_dpi=a.page_dpi,
+                table_mode=a.table_mode)

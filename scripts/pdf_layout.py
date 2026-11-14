@@ -49,13 +49,20 @@ PAGE_NUM_RE = re.compile(r'^\s*\d{1,4}\s*$')
 
 
 def is_slug(text):
-    """制版元数据 / 裁剪标记 / 空文本"""
+    """制版元数据（强特征）→ 命中即整行丢弃"""
     t = (text or '').strip()
     if not t:
         return True
-    if CROP_RE.match(t):
-        return True
     return any(p.search(t) for p in SLUG_PATTERNS)
+
+
+def is_symbol_noise(text):
+    """孤立装饰符号（裁剪标记）：仅当整行只有符号时才算噪音
+
+    注意不能用于「行内有别的文本」的场景：表格空值占位符就是单个 `-`。
+    """
+    t = (text or '').strip()
+    return bool(t) and bool(CROP_RE.match(t))
 
 
 def norm_key(text):
@@ -137,9 +144,15 @@ def clean_rows(page):
     rows = cluster_rows(spans)
     out = []
     for r in rows:
+        texts = [s.text.strip() for s in r if s.text.strip()]
+        if not texts:
+            continue
         raw = ''.join(s.text for s in r)
         # 行内任一非空白 span 命中制版元数据 → 整行丢弃
-        if any(is_slug(s.text) for s in r if s.text.strip()):
+        if any(is_slug(t) for t in texts):
+            continue
+        # 孤立裁剪符号（整行只有一个符号），表格空值 `-` 不会命中
+        if len(texts) == 1 and is_symbol_noise(texts[0]):
             continue
         text = re.sub(r'\s+', ' ', raw).strip()
         if not text or PAGE_NUM_RE.match(text):
@@ -563,12 +576,13 @@ def detect_running_heads(doc, sample=120):
     sampled = 0
     for pno in range(0, n, step):
         rows = clean_rows(doc[pno])
-        texts = [row_text(r) for r in rows if row_text(r)]
-        if not texts:
-            continue
-        for t in texts[:2]:
+        h = doc[pno].rect.height
+        # 只采样真正的页眉/页脚带，避免把正文首行（如公司抬头）误判成页眉
+        top_texts = [row_text(r) for r in rows if r[0].y0 < h * 0.12 and row_text(r)][:2]
+        bot_texts = [row_text(r) for r in rows if r[0].y0 > h * 0.88 and row_text(r)][-2:]
+        for t in top_texts:
             top[norm_key(t)] = top.get(norm_key(t), 0) + 1
-        for t in texts[-2:]:
+        for t in bot_texts:
             bot[norm_key(t)] = bot.get(norm_key(t), 0) + 1
         sampled += 1
     if not sampled:
@@ -578,14 +592,17 @@ def detect_running_heads(doc, sample=120):
             {k for k, c in bot.items() if c >= thresh})
 
 
-def drop_running_heads(rows, headers, footers):
-    """剔除命中页眉/页脚黑名单的首尾行（内部重复不算）"""
+def drop_running_heads(rows, headers, footers, page_height=None):
+    """剔除命中页眉/页脚黑名单的首尾行（仅限页眉带/页脚带，正文首行不误伤）"""
     if not rows:
         return rows
     out = list(rows)
-    if headers and out and norm_key(row_text(out[0])) in headers:
+    h = page_height or 0
+    top_y = out[0][0].y0 if out else 0
+    bot_y = out[-1][0].y0 if out else 0
+    if headers and out and (not h or top_y < h * 0.15) and norm_key(row_text(out[0])) in headers:
         out = out[1:]
-    if footers and out and norm_key(row_text(out[-1])) in footers:
+    if footers and out and (not h or bot_y > h * 0.85) and norm_key(row_text(out[-1])) in footers:
         out = out[:-1]
     return out
 
@@ -594,9 +611,9 @@ def content_vband(page, rows, pad=6):
     """内容区纵向范围（去掉页眉/页脚空白带），用于整页渲染裁剪"""
     if not rows:
         return 0, page.rect.height
-    ys = [r[0].y0 for r in rows] + [r[-1].y1 for r in rows]
-    y0 = max(0, min(ys) - pad)
-    y1 = min(page.rect.height, max(ys) + pad)
+    # 用所有 span 的极值：行内字号不同时 r[0]/r[-1] 未必是最上/最下
+    y0 = max(0, min(s.y0 for r in rows for s in r) - pad)
+    y1 = min(page.rect.height, max(s.y1 for r in rows for s in r) + pad)
     return y0, y1
 
 

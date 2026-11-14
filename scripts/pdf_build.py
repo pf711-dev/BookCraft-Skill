@@ -161,14 +161,13 @@ def render_figure(blk, ch_title=""):
 
 
 def render_toc_item(blk, zh):
-    """目录条目：标题 + 点线 + 页码（页码保留原书页码）"""
+    """目录条目：仅中文标题 + 点线 + 原书页码（用户要求，不附英文小字）"""
     title = zh or blk.get("title", "")
-    en = blk.get("title", "")
     page = blk.get("page", "")
-    sub = f"<span class='en'>{esc(en)}</span>" if zh and zh != en else ""
-    html = (f"<div class='toc-line'><span class='t'>{esc(title)}{sub}</span>"
-            f"<span class='dots'></span><span class='p'>{esc(str(page))}</span></div>")
-    md = f"- {title}{'（' + en + '）' if zh and zh != en else ''} …… {page}"
+    # dots 必须带内容：空 span 被序列化成自闭合标签，浏览器解析后 flex 布局塌陷
+    html = (f"<div class='toc-line'><span class='t'>{esc(title)}</span>"
+            f"<span class='dots'>&#160;</span><span class='p'>{esc(str(page))}</span></div>")
+    md = f"- {title} …… {page}"
     return [html], [md]
 
 

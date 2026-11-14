@@ -1283,6 +1283,7 @@ def _extract_pdf(args, workdir: Path):
         translate_type=args.type,
         output=str(args.output) if args.output else '',
         page_dpi=getattr(args, 'page_dpi', 150),
+        table_mode=getattr(args, 'table_mode', 'image'),
     )
 
 
@@ -1538,6 +1539,8 @@ def main():
                            help='[PDF] 整页文本少于该字符数判定为扫描页，默认 20')
     p_extract.add_argument('--page-dpi', type=int, default=150,
                            help='[PDF] 图表/复杂表整页渲染分辨率，默认 150')
+    p_extract.add_argument('--table-mode', choices=['image', 'rebuild'], default='image',
+                           help='[PDF] 数据表处理：image=整页原图保真（默认，脚注翻译）；rebuild=重建 HTML 表格')
     p_extract.add_argument('--no-merge', action='store_true', help='[PDF] 禁用跨页段落合并')
 
     # build 子命令

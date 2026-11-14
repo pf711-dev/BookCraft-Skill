@@ -74,7 +74,7 @@ class PdfPipelineTests(unittest.TestCase):
         cls.meta = extract_pdf(
             input_path=cls.pdf_path, workdir=str(cls.workdir),
             chapters_mode='pattern', chapter_pattern=r'^Chapter \d+',
-            translate_type='chinese_only')
+            translate_type='chinese_only', table_mode='rebuild')
 
     def _chapter(self, cid):
         return json.load(open(self.workdir / 'chapters' / f'{cid}.json', encoding='utf-8'))
@@ -134,6 +134,42 @@ class PdfPipelineTests(unittest.TestCase):
         # 译文映射率 100%
         self.assertGreater(self.meta['total_paragraphs'], 0)
         self.assertEqual(self.meta['tables_kept'], 2)
+
+
+@unittest.skipUnless(HAS_FITZ, "需要 pymupdf")
+class TableImageModeTests(unittest.TestCase):
+    """默认 table_mode=image：数据表整页原图保真，脚注/说明文字仍翻译"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='bc_pdf_img_')
+        cls.pdf_path = str(Path(cls.tmp) / 'book.pdf')
+        cls.workdir = Path(cls.tmp) / 'work'
+        _make_sample_pdf(cls.pdf_path)
+        from pdf_extract import extract_pdf
+        cls.meta = extract_pdf(
+            input_path=cls.pdf_path, workdir=str(cls.workdir),
+            chapters_mode='pattern', chapter_pattern=r'^Chapter \d+',
+            translate_type='chinese_only')
+
+    def test_table_pages_become_figure(self):
+        ch = json.load(open(self.workdir / 'chapters' / 'chapter_01.json', encoding='utf-8'))
+        figs = [b for b in ch['blocks'] if b['t'] == 'figure']
+        self.assertEqual(len(figs), 1)
+        self.assertEqual(figs[0]['reason'], 'table')
+        self.assertTrue((self.workdir / figs[0]['file']).exists())
+
+    def test_caption_text_still_translated(self):
+        """图表/表格页的说明文字仍进翻译流（只保留原文图片，不丢注释）"""
+        ch = json.load(open(self.workdir / 'chapters' / 'chapter_01.json', encoding='utf-8'))
+        texts = [b['text'] for b in ch['blocks'] if b['t'] == 'p']
+        self.assertTrue(any('consistent growth' in t for t in texts), texts)
+        paras = json.load(open(self.workdir / 'paragraphs.json', encoding='utf-8'))['paragraphs']
+        self.assertTrue(any('consistent growth' in p for p in paras))
+
+    def test_table_kept_count(self):
+        self.assertEqual(self.meta['tables_kept'], 2)
+        self.assertEqual(self.meta['figure_pages'], 2)
 
 
 def _make_sample_pdf(path):
