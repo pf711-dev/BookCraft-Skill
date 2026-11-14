@@ -406,10 +406,15 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
     n_tables = n_figures = n_verbatim = 0
     prev_para = None  # 跨页段落合并用
 
-    def emit_prose(ch, pno, rows=None):
+    def emit_prose(ch, pno, rows=None, filter_short=False):
         nonlocal para_chars, n_verbatim, prev_para
         if rows is None:
             rows = page_rows[pno]
+        if filter_short:
+            # 表格页残余行：短标签（"Total" / "Other" / "High Low"）是表格附属
+            # 文字，不是正文，丢弃避免翻译出无意义中文
+            rows = [r for r in rows
+                    if len(row_text(r).split()) >= 4 or len(row_text(r)) >= 30]
         if not rows:
             return
         blocks = prose_blocks(doc[pno], rows, page_body_size(rows, body_size))
@@ -454,7 +459,7 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
                 pos = 0
                 for (a, b), grid in sorted(zip(info["ranges"], info["grids"])):
                     if a > pos:
-                        emit_prose(ch, pno, rows[pos:a])
+                        emit_prose(ch, pno, rows[pos:a], filter_short=True)
                     if grid and any(any(c for c in r) for r in grid):
                         ch["blocks"].append({
                             "t": "table", "page": pno + 1, "rows": grid,
@@ -463,7 +468,7 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
                         n_tables += 1
                     pos = b
                 if pos < len(rows):
-                    emit_prose(ch, pno, rows[pos:])
+                    emit_prose(ch, pno, rows[pos:], filter_short=True)
                 prev_para = None
                 continue
             if kind == 'toc':

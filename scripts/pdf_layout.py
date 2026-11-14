@@ -454,6 +454,24 @@ def toc_items(rows):
 # 页面分类
 # ============================================================
 
+def is_multi_column_page(rows, page_width, min_rows=8, max_frac=0.5):
+    """双列版式检测（名录/索引页）：过半数行有两个间距很大的短单元格
+
+    这类页面按行拼接会把左右两列内容交错（如董事名录：姓名+职位），
+    重排无法保证语义，整页保真更合适。
+    """
+    if len(rows) < min_rows:
+        return False
+    two = 0
+    for r in rows:
+        cells = row_cells(r, gap=page_width * 0.10)
+        if len(cells) == 2:
+            texts = [cell_text(c) for c in cells]
+            if all(0 < len(t) <= 60 for t in texts):
+                two += 1
+    return two / len(rows) >= max_frac
+
+
 def page_profile(page, rows):
     """页面统计特征（用于分类与日志）"""
     chars = sum(len(s.text) for r in rows for s in r)
@@ -496,6 +514,15 @@ def classify_page(page, rows, cfg=None, body_size=10.0):
     if prof['drawings'] >= fig_drawings and prof['avg_chars'] < fig_avg:
         return 'figure', {**prof, 'reason': 'chart'}
 
+    # 目录页（先于双列判定：目录行也是「标题 + 页码」两段）
+    items = toc_items(rows)
+    if len(items) >= 5:
+        return 'toc', {**prof, 'items': items}
+
+    # 双列版式（名录/索引）→ 整页保真，避免左右列交错
+    if is_multi_column_page(rows, page.rect.width):
+        return 'figure', {**prof, 'reason': 'two-column'}
+
     # 表格候选
     ranges = table_ranges(rows)
     covered = sum(b - a for a, b in ranges) / max(1, len(rows))
@@ -517,11 +544,6 @@ def classify_page(page, rows, cfg=None, body_size=10.0):
                               'quality': round(min_q, 2)}
         return 'table', {**prof, 'ranges': ranges, 'grids': grids,
                          'table_coverage': covered, 'cols': max_cols}
-
-    # 目录页
-    items = toc_items(rows)
-    if len(items) >= 5:
-        return 'toc', {**prof, 'items': items}
 
     return 'prose', prof
 
