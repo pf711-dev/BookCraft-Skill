@@ -1282,6 +1282,7 @@ def _extract_pdf(args, workdir: Path):
         scan_min_chars=getattr(args, 'scan_min_chars', 20),
         translate_type=args.type,
         output=str(args.output) if args.output else '',
+        page_dpi=getattr(args, 'page_dpi', 150),
     )
 
 
@@ -1527,13 +1528,16 @@ def main():
     p_extract.add_argument('--type', choices=['bilingual', 'chinese_only'], default='bilingual',
                             help='翻译类型：bilingual（中英对照）或 chinese_only（仅中文），默认 bilingual')
     # PDF 专用参数（其他类型忽略）
-    p_extract.add_argument('--chapters', choices=['auto', 'outline', 'heading', 'pattern'],
-                           default='auto', help='[PDF] 章节检测策略，默认 auto（有书签用 outline，否则 heading）')
+    p_extract.add_argument('--chapters', choices=['auto', 'toc', 'outline', 'heading', 'pattern'],
+                           default='auto',
+                           help='[PDF] 章节检测策略，默认 auto（优先目录页，其次书签，最后字号检测）')
     p_extract.add_argument('--chapter-pattern', help='[PDF] 章节标题正则（--chapters pattern 时必需）')
     p_extract.add_argument('--heading-delta', type=float, default=2.0,
                            help='[PDF] 标题字号超出正文的差值，默认 2.0pt')
     p_extract.add_argument('--scan-min-chars', type=int, default=20,
                            help='[PDF] 整页文本少于该字符数判定为扫描页，默认 20')
+    p_extract.add_argument('--page-dpi', type=int, default=150,
+                           help='[PDF] 图表/复杂表整页渲染分辨率，默认 150')
     p_extract.add_argument('--no-merge', action='store_true', help='[PDF] 禁用跨页段落合并')
 
     # build 子命令

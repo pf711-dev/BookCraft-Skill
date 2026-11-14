@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """PDF 结构化提取模块（BookCraft PDF 支持 · 提取层）
 
-将文本型 PDF 提取为章节块序列（段落 + 图片锚点 + 扫描页标记），
-输出与 BookCraft 现有翻译流程兼容的 paragraphs.json。
+将文本型 PDF 提取为章节块序列，输出与 BookCraft 翻译流程兼容的 paragraphs.json。
+
+版面分析（pdf_layout.py）把每页判定为：
+  prose   正文页 → 段落块（保留字号/粗体/对齐，译文渲染为 h2/h3/p）
+  table   规整数据表 → 表格块（保留原文，不进翻译流）
+  figure  图表/地图/复杂表 → 整页渲染 PNG（版式保真，不进翻译流）
+  toc     目录页 → toc_item 块（标题参与翻译，页码保留）
+  scan    整页无文本层 → 截图存 scans/（由 Agent 识图翻译）
 
 章节检测策略（--chapters）：
-  auto     默认。有 PDF 书签用 outline，否则用 heading 自动字号检测
-  outline  按 PDF 书签目录（get_toc）分章，最可靠
-  heading  自动检测：字号明显大于正文（>= 正文字号 + heading_delta）的短文本视为章节标题
+  auto     默认。优先解析目录页（标题+页码）；失败则书签 outline；再失败则 heading
+  toc      解析目录页，按标题定位起始页；定位失败用页码偏移兜底
+  outline  按 PDF 书签目录（get_toc）分章
+  heading  字号明显大于正文（>= 正文字号 + heading_delta）的页首短文本视为章节标题
   pattern  按用户正则匹配每页开头若干行（配合 --chapter-pattern）
 
-提取规则（来自 Nomad 信件全集翻译实践）：
-  - 文本块按 y 坐标排序保阅读顺序；跨页段落自动合并（上段无句末标点 + 下段小写开头）
-  - 纯数字行 = 页码，剔除；高频页首/页尾短文本 = 页眉/页脚，剔除
-  - 电话/传真行、数字占比 > 45% 的数据表行 → verbatim（保留原文，不进翻译批次）
-  - 整页文本 < scan-min-chars → 判定扫描页，200dpi 截图存 scans/（由 Agent 识图翻译，
-    译文写 scan_translations.json，组装时"译文在前 + 原图附后"）
-  - 图片块按页面位置锚定进段落流；任一边 < 60px 的小图视为装饰，组装时不插入正文
+净化与保留规则：
+  - 制版元数据（Merrill 排版系统页眉/页脚/裁剪标记）整行剔除
+  - 页码、跨页重复页眉页脚剔除
+  - 表格 / 图表页保留原文（用户设定：纯数字表格与复杂图表都不翻译）
+  - 电话/数据行/公式行 → verbatim（保留原文，不进翻译批次）
+  - 跨页段落合并（上段无句末标点 + 下段小写开头）
   - 断词修复 "exam- ple" → "example"
-  - 年份正则注意用 20\\d\\d 而非 200\\d（2000-2009 之外的年份会漏检）
 
 依赖：PyMuPDF（fitz）
 """
@@ -30,27 +35,29 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-PAGE_NUM_RE = re.compile(r'^\s*\d{1,4}\s*$')
+sys.path.insert(0, str(Path(__file__).parent))
+
+from pdf_layout import (  # noqa: E402
+    Span, clean_rows, cluster_rows, row_text, row_cells, cell_text,
+    is_slug, is_numeric, split_paragraphs, classify_page, build_grid,
+    numeric_columns, detect_running_heads, drop_running_heads,
+    find_toc_page, locate_chapters, render_page_png, content_vband,
+)
+
 PHONE_RE = re.compile(r'[TtF]:\s*\+\d+|tel[:.].{0,20}\d{6,}|fax[:.].{0,20}\d{6,}', re.I)
 HEADING_TEXT_RE = re.compile(r'^\s*[\dIVXLC]+[\.\)]?\s+\S+|^第.章|^Chapter\b|^[A-Z\u4e00-\u9fff]', re.I)
+PAGE_NUM_RE = re.compile(r'^\s*\d{1,4}\s*$')
 
 
-def block_text(block):
-    parts = []
-    for line in block.get("lines", []):
-        parts.append("".join(s["text"] for s in line["spans"]))
-    return " ".join(parts)
-
+# ============================================================
+# 文本工具
+# ============================================================
 
 def normalize(text):
     t = re.sub(r'\s+', ' ', text).strip()
     t = re.sub(r'(\w)- (\w)', r'\1\2', t)  # 断词修复
     return t
 
-
-# ============================================================
-# 章节/版式探测
-# ============================================================
 
 def detect_body_size(doc):
     """统计正文字号（按字符量加权）"""
@@ -67,21 +74,20 @@ def detect_body_size(doc):
     return size_chars.most_common(1)[0][0]
 
 
+# ============================================================
+# 章节检测
+# ============================================================
+
 def collect_heading_candidates(doc, body_size, delta, head_lines=6):
-    """heading 策略：每页开头 head_lines 块内，字号 >= body+delta 的短文本视为章节标题"""
-    titles = {}  # pno -> title text
+    """heading 策略：每页开头 head_lines 行内，字号 >= body+delta 的短文本视为章节标题"""
+    titles = {}
     for pno in range(doc.page_count):
-        d = doc[pno].get_text("dict")
-        blocks = [b for b in d["blocks"] if b["type"] == 0]
-        blocks.sort(key=lambda b: b["bbox"][1])
-        for b in blocks[:head_lines]:
-            txt = normalize(block_text(b))
+        rows = clean_rows(doc[pno])
+        for b in rows[:head_lines]:
+            txt = normalize(row_text(b))
             if not txt or PAGE_NUM_RE.match(txt) or len(txt) > 100:
                 continue
-            max_size = 0
-            for line in b["lines"]:
-                for span in line["spans"]:
-                    max_size = max(max_size, span["size"])
+            max_size = max(s.size for s in b)
             if max_size >= body_size + delta and HEADING_TEXT_RE.match(txt):
                 titles[pno] = txt
                 break
@@ -90,7 +96,7 @@ def collect_heading_candidates(doc, body_size, delta, head_lines=6):
 
 def collect_pattern_matches(doc, pattern, head_lines=10):
     """pattern 策略：正则匹配每页开头（去页码）若干行的拼接文本。
-    支持多行标题（如 "Interim Letter\nFor the period ended ..."）：
+    支持多行标题（如 "Interim Letter\\nFor the period ended ..."）：
     以命中所在的起始行作为章节标题锚点。"""
     rx = re.compile(pattern, re.I | re.M)
     titles = {}
@@ -101,7 +107,6 @@ def collect_pattern_matches(doc, pattern, head_lines=10):
         joined = '\n'.join(lines)
         m = rx.search(joined)
         if m:
-            # 命中起始行 = 标题锚点行
             start_line = joined[:m.start()].count('\n')
             title = lines[start_line] if start_line < len(lines) else m.group(0)
             titles[pno] = title[:100]
@@ -121,36 +126,43 @@ def outline_toc(doc):
     return titles
 
 
-def detect_headers_footers(doc, sample_pages=200):
-    """高频页首/页尾短文本 → 页眉/页脚黑名单（仅过滤对应位置的匹配）"""
-    n = doc.page_count
-    step = max(1, n // sample_pages)
-    top_c, bot_c = Counter(), Counter()
-    sampled = 0
-    for pno in range(0, n, step):
-        d = doc[pno].get_text("dict")
-        blocks = [b for b in d["blocks"] if b["type"] == 0]
-        blocks.sort(key=lambda b: b["bbox"][1])
-        texts = [normalize(block_text(b)) for b in blocks]
-        texts = [t for t in texts if t and len(t) <= 80 and not PAGE_NUM_RE.match(t)]
-        if texts:
-            top_c[texts[0]] += 1
-            if len(texts) > 1:
-                bot_c[texts[-1]] += 1
-        sampled += 1
-    if sampled == 0:
-        return set(), set()
-    thresh = max(2, sampled * 0.3)
-    return ({t for t, c in top_c.items() if c >= thresh},
-            {t for t, c in bot_c.items() if c >= thresh})
+def resolve_titles_with_offset(located, items, page_count, toc_pno):
+    """目录定位结果 + 页码偏移兜底 → {pno: title}
+
+    部分标题与正文措辞不同（如 "Letter to Shareholders" 实际是 "TO OUR SHAREHOLDERS"），
+    精确匹配会漏。用已匹配条目的 (pdf_page - toc_page) 中位数作偏移量补齐。
+    """
+    offsets = []
+    found = {}
+    for pno, title in located:
+        for it in items:
+            if it['title'] == title:
+                offsets.append(pno + 1 - it['page'])
+                break
+        found[title] = pno
+    if not offsets:
+        return {pno: t for pno, t in located}
+    offsets.sort()
+    offset = offsets[len(offsets) // 2]
+
+    titles, used = {}, set()
+    for it in items:
+        pno = found.get(it['title'])
+        if pno is None:
+            cand = it['page'] - 1 + offset
+            if 0 <= cand < page_count:
+                pno = cand
+        if pno is None or pno in used:
+            continue
+        used.add(pno)
+        titles[pno] = it['title']
+    return dict(sorted(titles.items()))
 
 
 # ============================================================
-# 主提取
+# 正文段落
 # ============================================================
 
-# 数学符号（含 Greek 字符）：公式行检测。公式不该翻译（模型改写极易破坏），
-# 密度高的行直接 verbatim 保留原文（不做公式识别重建，扫描页识图兑底）
 MATH_CHARS_RE = re.compile(
     r'[\u221a\u2211\u222b\u222e\u220f\u00b1\u2264\u2265\u2260\u2248\u2261\u221e\u2202\u2207\u2206\u00d7\u00f7\u2208\u2209\u2282\u2283\u222a\u2229\u22a5\u2220\u00b5\u00b0\u2032\u2033'
     r'\u0391-\u03c9\u03d0-\u03ff]')
@@ -161,7 +173,7 @@ def math_symbol_count(text):
 
 
 def is_verbatim(text):
-    """信头地址/电话/纯数据表行/公式行 → 保留原文不翻译"""
+    """信头地址/电话/纯数据行/公式行 → 保留原文不翻译"""
     t = text.strip()
     if len(t) <= 2:
         return True
@@ -172,66 +184,165 @@ def is_verbatim(text):
         numish = sum(1 for x in toks if re.fullmatch(r'[\d.,%()$+-]+|[AU]?\$[\d.,bnm]*', x))
         if numish / len(toks) > 0.45:
             return True
-    # 公式行：数学符号 >=3 个，或 >=2 个且密度 >=8%（避免正文偶现 "≤ 5 days" 误伤）
     math_n = math_symbol_count(t)
     if math_n >= 3 or (math_n >= 2 and math_n / max(1, len(t)) >= 0.08):
         return True
-    # 字体映射乱码兑底：PyMuPDF 对无 ToUnicode 映射的公式字形成片输出 U+00B7（·），
-    # 密集 · 是乱码公式/符号行的典型特征，原样保护避免模型对乱码再创作
     if t.count('·') >= 3:
         return True
     return False
 
 
+def page_body_size(rows, default=10.0):
+    """页面正文字号（按字符量加权的众数）：不同章节可有不同字号（如致股东信 9.3pt）"""
+    c = Counter()
+    for r in rows:
+        for s in r:
+            c[s.size] += len(s.text)
+    return c.most_common(1)[0][0] if c else default
+
+
+def para_style(rows, body_size, page_w):
+    """段落样式：字号档位 / 加粗 / 对齐"""
+    size = max(s.size for r in rows for s in r)
+    bold = all(s.bold for r in rows for s in r)
+    italic = all(s.italic for r in rows for s in r)
+    text = normalize(" ".join(row_text(r) for r in rows))
+    xs0 = min(r[0].x0 for r in rows)
+    xs1 = max(r[-1].x1 for r in rows)
+    center = (xs0 + xs1) / 2
+    align = "center" if abs(center - page_w / 2) < 18 and len(text) < 90 else "left"
+    return {"size": size, "bold": bold, "italic": italic, "align": align}
+
+
+def heading_level(style, body_size, single_line=True):
+    """字号/加粗/斜体 → 标题层级（2=h2, 3=h3, 4=h4）；非标题返回 0"""
+    if style["align"] == "center" and style["bold"] and style["size"] >= body_size:
+        return 2
+    if style["bold"] and style["size"] >= body_size + 1.5:
+        return 2
+    if style["bold"] and style["size"] >= body_size:
+        return 3
+    if style["size"] >= body_size + 3.5:
+        return 2
+    # 附注小标题常用斜体（如 "Basis of Presentation"），仅限单行短文本
+    if (single_line and style.get("italic") and style["size"] >= body_size - 0.5
+            and style["align"] != "center"):
+        return 4
+    return 0
+
+
+def split_page_paragraphs(rows, body_size):
+    """先切出公式/数据行（verbatim 自成一段），其余行按缩进/间距分段"""
+    groups, cur = [], []
+    for r in rows:
+        if is_verbatim(row_text(r)):
+            if cur:
+                groups.append(cur)
+                cur = []
+            groups.append([r])
+        else:
+            cur.append(r)
+    if cur:
+        groups.append(cur)
+    out = []
+    for g in groups:
+        if len(g) == 1 and is_verbatim(row_text(g[0])):
+            out.append(g)
+        else:
+            out.extend(split_paragraphs(g, body_size))
+    return out
+
+
+def prose_blocks(page, rows, body_size, drop_vb=True):
+    """正文页 → 段落/标题块（body_size 传页面级字号，标题判定才准确）"""
+    blocks = []
+    page_w = page.rect.width
+    paras = split_page_paragraphs(rows, body_size)
+    for pr in paras:
+        text = normalize(" ".join(row_text(r) for r in pr))
+        if len(text) <= 1:
+            continue
+        style = para_style(pr, body_size, page_w)
+        lvl = heading_level(style, body_size, single_line=(len(pr) == 1))
+        if lvl:
+            # 同一标题跨行（如 "...CONDITION" / "AND RESULTS OF OPERATIONS"）→ 合并
+            if (blocks and blocks[-1]["t"] == "heading"
+                    and blocks[-1]["level"] == lvl
+                    and abs(blocks[-1]["style"]["size"] - style["size"]) < 0.2
+                    and len(blocks[-1]["text"]) + len(text) < 160):
+                blocks[-1]["text"] = normalize(blocks[-1]["text"] + " " + text)
+                continue
+            blocks.append({"t": "heading", "level": lvl, "text": text, "style": style})
+        elif drop_vb and is_verbatim(text):
+            blocks.append({"t": "p", "text": text, "verbatim": True, "style": style})
+        else:
+            blocks.append({"t": "p", "text": text, "style": style})
+    return blocks
+
+
+# ============================================================
+# 主提取
+# ============================================================
+
 def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
                 chapter_pattern: str = None, heading_delta: float = 2.0,
                 scan_min_chars: int = 20, no_merge: bool = False,
-                translate_type: str = 'chinese_only', output: str = ''):
+                translate_type: str = 'chinese_only', output: str = '',
+                page_dpi: int = 150, legacy_blocks: bool = False):
     """入口：提取 PDF → workdir（chapters/ + paragraphs.json + meta.json 等）"""
     import fitz
 
     doc = fitz.open(input_path)
     workdir = Path(workdir)
-    for sub in ('chapters', 'images', 'scans'):
+    for sub in ('chapters', 'images', 'scans', 'pages'):
         (workdir / sub).mkdir(parents=True, exist_ok=True)
 
     body_size = detect_body_size(doc)
+    headers, footers = detect_running_heads(doc)
 
-    # 1. 章节标题定位
-    if chapters_mode == 'auto':
-        chapters_mode = 'outline' if doc.get_toc() else 'heading'
-    if chapters_mode == 'outline':
-        titles = outline_toc(doc)
-        if not titles:
-            print("⚠️  PDF 无书签目录，回退到 heading 自动检测", file=sys.stderr)
+    # ---------- 1. 章节定位 ----------
+    titles, toc_page = {}, None
+    detected_by = chapters_mode
+
+    if chapters_mode in ('auto', 'toc'):
+        toc_page, items = find_toc_page(doc)
+        if items:
+            located = locate_chapters(doc, items, start_after=toc_page)
+            titles = resolve_titles_with_offset(located, items, doc.page_count, toc_page)
+            detected_by = 'toc'
+            print(f"目录页解析：第 {toc_page + 1} 页，{len(items)} 条；"
+                  f"定位到 {len(titles)} 章", file=sys.stderr)
+        elif chapters_mode == 'toc':
+            raise SystemExit("未找到目录页（含 ≥5 条 `标题 .... 页码` 行的页）。"
+                             "请改用 --chapters outline/heading/pattern")
+
+    if len(titles) < 2 and chapters_mode in ('auto', 'outline'):
+        if doc.get_toc():
+            titles = outline_toc(doc)
+            detected_by = 'outline'
+        else:
             titles = collect_heading_candidates(doc, body_size, heading_delta)
-            chapters_mode = 'heading'
+            detected_by = 'heading'
+    elif chapters_mode == 'heading':
+        titles = collect_heading_candidates(doc, body_size, heading_delta)
+        detected_by = 'heading'
     elif chapters_mode == 'pattern':
         if not chapter_pattern:
             raise ValueError("--chapters pattern 需要 --chapter-pattern 正则")
         titles = collect_pattern_matches(doc, chapter_pattern)
-    else:
-        titles = collect_heading_candidates(doc, body_size, heading_delta)
+        detected_by = 'pattern'
 
     if len(titles) < 2:
-        if chapters_mode == 'pattern':
-            # 用户显式提供的正则没匹配到 → 约束未满足，报错让用户修
+        if detected_by == 'pattern':
             raise SystemExit(
                 f"正则未匹配到章节标题（{len(titles)} 个）。"
                 f"请检查 --chapter-pattern：{chapter_pattern}")
-        # 自动检测失败（图片型 PDF 无文本层 / 无标题结构的书）→ 整本单章 fallback。
-        # 扫描页截图照常产出 scans/，模型视觉能力由预检（SKILL.md 步骤 1.2）判断；
-        # 识图翻译时按 chapter_start 标记在 build 阶段重建章节
         print(f"⚠️  自动章节检测仅命中 {len(titles)} 个标题，回退为整本单章。"
               f"若为图片型 PDF，将由预检判断模型视觉能力后走整本识图翻译", file=sys.stderr)
         titles = {}
 
-    # 2. 组章节：front（首个标题前的页）+ 各标题页区间；无标题 → 整本单章
+    # ---------- 2. 章节页区间 ----------
     starts = sorted(titles.keys())
-    headers, footers = detect_headers_footers(doc)
-    if headers or footers:
-        print(f"页眉黑名单: {len(headers)} 条，页脚黑名单: {len(footers)} 条")
-
     chapters = []
     if not starts:
         chapters.append({"id": "book", "title_en": Path(input_path).stem,
@@ -240,113 +351,161 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
         if starts[0] > 0:
             chapters.append({"id": "front", "title_en": "Front Matter",
                              "pages": [1, starts[0]], "blocks": []})
-        for i, pno in enumerate(starts):
-            end = starts[i + 1] if i + 1 < len(starts) else doc.page_count
-            chapters.append({"id": f"chapter_{i+1:02d}", "title_en": titles[pno],
+        # 同页多章节：保留首个标题，其余页码顺延（避免空章）
+        uniq = []
+        for pno in starts:
+            if uniq and pno <= uniq[-1]:
+                continue
+            uniq.append(pno)
+        for i, pno in enumerate(uniq):
+            end = uniq[i + 1] if i + 1 < len(uniq) else doc.page_count
+            chapters.append({"id": f"chapter_{i + 1:02d}", "title_en": titles[pno],
                              "pages": [pno + 1, end], "blocks": [],
                              "heading_page": pno})
 
-    # 3. 逐页提取块
-    img_count = scan_count = 0
+    # ---------- 3. 逐页分析 ----------
+    page_kind = {}   # pno -> (kind, info)
+    page_rows = {}
+    scan_count = 0
+    img_count = 0
+    for pno in range(doc.page_count):
+        rows = clean_rows(doc[pno])
+        rows = drop_running_heads(rows, headers, footers)
+        page_rows[pno] = rows
+        chars = sum(len(s.text) for r in rows for s in r)
+        if chars < scan_min_chars:
+            pix = doc[pno].get_pixmap(dpi=200)
+            fn = f"scans/scan_p{pno + 1:03d}.png"
+            pix.save(str(workdir / fn))
+            page_kind[pno] = ('scan', {"file": fn})
+            scan_count += 1
+            continue
+        kind, info = classify_page(doc[pno], rows, body_size=body_size)
+        page_kind[pno] = (kind, info)
+
+    # 内嵌位图（非整页 figure 时按 y 锚定进正文）
+    embedded = {}
+    for pno in range(doc.page_count):
+        kind, _ = page_kind[pno]
+        if kind in ('figure', 'scan'):
+            continue
+        imgs = []
+        for b in doc[pno].get_text('dict')['blocks']:
+            if b['type'] != 1:
+                continue
+            img_count += 1
+            fn = f"images/img_{img_count:03d}_p{pno + 1:03d}.{b.get('ext', 'png')}"
+            (workdir / fn).write_bytes(b['image'])
+            small = min(b.get('width', 0), b.get('height', 0)) < 60
+            imgs.append({"t": "img", "file": fn, "y": round(b['bbox'][1]),
+                         **({"small": True} if small else {})})
+        embedded[pno] = imgs
+
+    # ---------- 4. 组装章节块 ----------
+    para_chars = 0
+    n_tables = n_figures = n_verbatim = 0
+    prev_para = None  # 跨页段落合并用
+
+    def emit_prose(ch, pno, rows=None):
+        nonlocal para_chars, n_verbatim, prev_para
+        if rows is None:
+            rows = page_rows[pno]
+        if not rows:
+            return
+        blocks = prose_blocks(doc[pno], rows, page_body_size(rows, body_size))
+        for blk in blocks:
+            if prev_para is not None and blk["t"] == "p" and not blk.get("verbatim"):
+                if (prev_para["text"][-1:] not in '.!?:;”"\')'
+                        and blk["text"][:1].islower()):
+                    prev_para["text"] = normalize(prev_para["text"] + " " + blk["text"])
+                    prev_para = None if not no_merge else prev_para
+                    continue
+            prev_para = None
+            if blk.get("verbatim"):
+                n_verbatim += 1
+            else:
+                para_chars += len(blk["text"])
+                prev_para = blk
+            ch["blocks"].append(blk)
+
     for ch in chapters:
         p0, p1 = ch["pages"]
         for pno in range(p0 - 1, p1):
-            page = doc[pno]
-            page_h = page.rect.height
-            raw = page.get_text("text")
-            if len(raw.strip()) < scan_min_chars:
-                pix = page.get_pixmap(dpi=200)
-                fn = f"scans/scan_p{pno+1:03d}.png"
-                pix.save(str(workdir / fn))
-                ch["blocks"].append({"t": "scan", "file": fn, "page": pno + 1})
-                scan_count += 1
+            if pno >= doc.page_count:
+                break
+            kind, info = page_kind[pno]
+            if kind == 'blank':
                 continue
-            d = page.get_text("dict")
-            blocks = sorted(d["blocks"], key=lambda b: (b["bbox"][1], b["bbox"][0]))
-            page_first, page_last = True, True  # 首个/末个文本块（页眉页脚判定用）
-            for b in blocks:
-                y0, y1 = b["bbox"][1], b["bbox"][3]
-                if b["type"] == 1:  # 图片
-                    img_count += 1
-                    try:
-                        fn = f"images/img_{img_count:03d}_p{pno+1:03d}.{b.get('ext', 'png')}"
-                        (workdir / fn).write_bytes(b["image"])
-                        small = min(b.get("width", 0), b.get("height", 0)) < 60
-                        ch["blocks"].append({"t": "img", "file": fn, "y": round(y0),
-                                             **({"small": True} if small else {})})
-                    except Exception as e:
-                        print(f"  !! 图片提取失败 p{pno+1}: {e}", file=sys.stderr)
-                    continue
-                txt = normalize(block_text(b))
-                if not txt or PAGE_NUM_RE.match(txt):
-                    continue
-                if page_first and txt in headers and y0 < page_h * 0.2:
-                    page_first = False
-                    continue
-                page_first = False
-                if page_last and txt in footers and y1 > page_h * 0.8:
-                    continue
-                page_last = False
-                if len(txt) <= 1:
-                    continue
-                heading = (pno == ch.get("heading_page")
-                           and txt == ch["title_en"] and not no_merge)
-                ch["blocks"].append({"t": "p", "text": txt, "y": round(y0),
-                                     **({"heading": True} if heading else {})})
-            # 标记末个文本块已消费（简化：循环内按顺序处理即可）
-    # 扫描页占比提示（中性）：图片型 PDF 是否可译取决于模型视觉能力，预检时判断
-    if scan_count > doc.page_count * 0.6:
-        print(f"ℹ️  {scan_count}/{doc.page_count} 页为扫描页（图片型 PDF）。"
-              f"整本将走识图翻译（约 {scan_count} 次视觉调用），"
-              f"需要模型具备视觉能力——预检时将自动判断并告知用户", file=sys.stderr)
+            if kind == 'scan':
+                ch["blocks"].append({"t": "scan", "file": info["file"], "page": pno + 1})
+                prev_para = None
+                continue
+            if kind == 'figure':
+                fn = f"pages/page_{pno + 1:03d}.png"
+                render_page_png(doc[pno], workdir / fn, page_rows[pno], dpi=page_dpi)
+                ch["blocks"].append({"t": "figure", "file": fn, "page": pno + 1,
+                                     "reason": info.get("reason", "chart")})
+                n_figures += 1
+                prev_para = None
+                continue
+            if kind == 'table':
+                # 混合页：表格区间之外的文本仍按正文处理，避免丢内容
+                rows = page_rows[pno]
+                pos = 0
+                for (a, b), grid in sorted(zip(info["ranges"], info["grids"])):
+                    if a > pos:
+                        emit_prose(ch, pno, rows[pos:a])
+                    if grid and any(any(c for c in r) for r in grid):
+                        ch["blocks"].append({
+                            "t": "table", "page": pno + 1, "rows": grid,
+                            "numeric": numeric_columns(grid),
+                        })
+                        n_tables += 1
+                    pos = b
+                if pos < len(rows):
+                    emit_prose(ch, pno, rows[pos:])
+                prev_para = None
+                continue
+            if kind == 'toc':
+                for idx, it in enumerate(info["items"]):
+                    ch["blocks"].append({"t": "toc_item", "title": it["title"],
+                                         "page": it["page"]})
+                prev_para = None
+                continue
+            # prose：先放页内嵌图（按 y），再段落（图文相对顺序由 y 近似）
+            emit_prose(ch, pno)
+            for blk in embedded.get(pno, []):
+                ch["blocks"].append(blk)
 
-    # 4. 跨页段落合并（排除 verbatim 候选块：数据行不与表头/正文行拼接，
-    #    否则表头被数据行吞进同一块后整块 verbatim，表头就进不了翻译流）
-    if not no_merge:
-        for ch in chapters:
-            merged = []
-            for blk in ch["blocks"]:
-                if (blk["t"] == "p" and merged and merged[-1]["t"] == "p"
-                        and not blk.get("heading") and not merged[-1].get("heading")
-                        and not is_verbatim(blk["text"]) and not is_verbatim(merged[-1]["text"])):
-                    prev = merged[-1]["text"]
-                    if prev and prev[-1] not in '.!?:;”"\')' and blk["text"][:1].islower():
-                        merged[-1]["text"] = prev + " " + blk["text"]
-                        continue
-                merged.append(blk)
-            ch["blocks"] = merged
-
-    # 5. 落盘 + 兼容 BookCraft 翻译流程的 paragraphs.json
-    paragraphs, pids, verbatim_count = [], [], 0
-    for ch in chapters:
-        for idx, blk in enumerate(ch["blocks"]):
-            if blk["t"] != "p":
-                continue
-            if is_verbatim(blk["text"]):
-                blk["verbatim"] = True
-                verbatim_count += 1
-                continue
-            pid = f"{ch['id']}:{idx}"
-            paragraphs.append(blk["text"])
-            pids.append(pid)
         ch.pop("heading_page", None)
         ch["words"] = sum(len(b.get("text", "").split()) for b in ch["blocks"])
         with open(workdir / "chapters" / f"{ch['id']}.json", "w", encoding="utf-8") as f:
             json.dump(ch, f, ensure_ascii=False, indent=1)
+
+    # ---------- 5. 翻译单元（段落/标题/目录条目）----------
+    paragraphs, pids = [], []
+    for ch in chapters:
+        for idx, blk in enumerate(ch["blocks"]):
+            if blk["t"] in ("p", "heading"):
+                if blk.get("verbatim"):
+                    continue
+                paragraphs.append(blk["text"])
+                pids.append(f"{ch['id']}:{idx}")
+            elif blk["t"] == "toc_item":
+                paragraphs.append(blk["title"])
+                pids.append(f"{ch['id']}:{idx}")
 
     with open(workdir / "paragraphs.json", "w", encoding="utf-8") as f:
         json.dump({"paragraphs": paragraphs}, f, ensure_ascii=False, indent=2)
     with open(workdir / "pids.json", "w", encoding="utf-8") as f:
         json.dump({"pids": pids}, f, ensure_ascii=False, indent=2)
 
-    # 术语表候选（复用 BookCraft 主脚本逻辑）
+    # 术语表候选
     try:
-        sys.path.insert(0, str(Path(__file__).parent))
         from translate import extract_glossary_candidates
         candidates = extract_glossary_candidates(paragraphs)
     except Exception:
-        from collections import Counter as _C
-        freq = _C()
+        freq = Counter()
         for p in paragraphs:
             for m in re.finditer(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}\b", p):
                 freq[m.group(0)] += 1
@@ -354,37 +513,42 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
     with open(workdir / "glossary_candidates.json", "w", encoding="utf-8") as f:
         json.dump({"candidates": candidates}, f, ensure_ascii=False, indent=2)
 
-    # 预检预估字段（SKILL.md 步骤 1.2 预检报告用；est_batches 为 3000 词/批口径）
     total_words = sum(len(p.split()) for p in paragraphs)
-    est_batches = -(-total_words // 3000)  # ceil
+    est_batches = -(-total_words // 3000)
+    kinds = Counter(k for k, _ in page_kind.values())
 
     meta = {
         "type": "pdf", "input": str(input_path), "output": output,
         "translate_type": translate_type,
-        "chapter_strategy": chapters_mode, "chapter_pattern": chapter_pattern,
+        "chapter_strategy": detected_by, "chapter_pattern": chapter_pattern,
         "body_font_size": body_size,
         "chapters": [{"id": c["id"], "title_en": c["title_en"], "pages": c["pages"],
                       "words": c["words"]} for c in chapters],
         "total_paragraphs": len(paragraphs),
-        "verbatim_paragraphs": verbatim_count,
+        "verbatim_paragraphs": n_verbatim,
         "content_images": img_count, "scan_pages": scan_count,
+        "tables_kept": n_tables, "figure_pages": n_figures,
+        "page_types": dict(kinds),
         "total_words": total_words, "est_batches": est_batches,
+        "pdf_layout": "v1",
     }
     with open(workdir / "meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
 
     print(json.dumps({
         "status": "extracted", "type": "pdf",
-        "chapter_strategy": chapters_mode,
+        "chapter_strategy": detected_by,
         "chapters": len(chapters),
         "total_paragraphs": len(paragraphs),
-        "verbatim_paragraphs": verbatim_count,
+        "verbatim_paragraphs": n_verbatim,
         "content_images": img_count, "scan_pages": scan_count,
+        "tables_kept": n_tables, "figure_pages": n_figures,
+        "page_types": dict(kinds),
         "total_words": total_words, "est_batches": est_batches,
         "workdir": str(workdir),
         "next_step": "按 SKILL.md 步骤 1.2 生成预检报告，用户确认后先翻译术语表写入 glossary.json，"
                      "再分批翻译段落写入 translations.json（数组与 paragraphs.json 一一对应）；"
-                     "扫描页识图翻译写 scan_translations.json",
+                     "表格与图表页保留原文，不参与翻译；扫描页识图翻译写 scan_translations.json",
     }, ensure_ascii=False, indent=1))
     return meta
 
@@ -393,16 +557,18 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description='BookCraft PDF 提取层')
     ap.add_argument('--input', required=True)
     ap.add_argument('--workdir', required=True)
-    ap.add_argument('--chapters', choices=['auto', 'outline', 'heading', 'pattern'],
+    ap.add_argument('--chapters', choices=['auto', 'toc', 'outline', 'heading', 'pattern'],
                     default='auto')
     ap.add_argument('--chapter-pattern', help='章节标题正则（--chapters pattern 时必需）')
     ap.add_argument('--heading-delta', type=float, default=2.0,
                     help='标题字号超出正文的差值，默认 2.0pt')
     ap.add_argument('--scan-min-chars', type=int, default=20,
                     help='整页文本少于该字符数判定为扫描页，默认 20')
+    ap.add_argument('--page-dpi', type=int, default=150,
+                    help='图表页整页渲染分辨率，默认 150')
     ap.add_argument('--no-merge', action='store_true', help='禁用跨页段落合并')
     ap.add_argument('--type', choices=['bilingual', 'chinese_only'],
                     default='chinese_only')
     a = ap.parse_args()
     extract_pdf(a.input, a.workdir, a.chapters, a.chapter_pattern, a.heading_delta,
-                a.scan_min_chars, a.no_merge, a.type)
+                a.scan_min_chars, a.no_merge, a.type, page_dpi=a.page_dpi)

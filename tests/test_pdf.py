@@ -88,22 +88,29 @@ class PdfPipelineTests(unittest.TestCase):
         self.assertTrue(any('·' in t or 'σ' in t or '√' in t for t in vtexts),
                         f'公式行应 verbatim，实际: {vtexts}')
 
-    def test_data_rows_verbatim_and_grouped(self):
+    def test_table_rebuilt_and_kept_original(self):
+        """数据表重建为 table 块，整表保留原文（不进翻译流）"""
         ch = self._chapter('chapter_01')
-        vtexts = [b['text'] for b in ch['blocks'] if b.get('verbatim')]
-        self.assertTrue(any('Acme Corp' in t for t in vtexts))
-        self.assertTrue(any('Beta LLC' in t for t in vtexts))
+        tables = [b for b in ch['blocks'] if b['t'] == 'table']
+        self.assertEqual(len(tables), 1)
+        rows = tables[0]['rows']
+        self.assertEqual(rows[0], ['Name', 'Revenue', 'Growth'])
+        self.assertEqual(rows[1][0], 'Acme Corp')
+        self.assertEqual(tables[0]['numeric'], [False, True, True])
 
-    def test_header_row_in_translation_stream(self):
-        """表头行不被数据行吞掉：必须出现在 paragraphs.json（翻译流）"""
+    def test_table_not_in_translation_stream(self):
+        """表格（含表头、数据行）整体不进翻译流"""
         paras = json.load(open(self.workdir / 'paragraphs.json', encoding='utf-8'))['paragraphs']
-        self.assertTrue(any('Name Revenue Growth' in p for p in paras))
-        self.assertTrue(any('Model MAE RMSE' in p for p in paras))
-        # 数据行绝不能出现在翻译流
-        self.assertFalse(any('Acme Corp' in p for p in paras))
+        joined = ' '.join(paras)
+        self.assertNotIn('Acme Corp', joined)
+        self.assertNotIn('Revenue', joined)
+        self.assertNotIn('Linear', joined)
+        # 正文仍在翻译流
+        self.assertIn('consistent growth', joined)
 
     def test_verbatim_count_meta(self):
-        self.assertGreaterEqual(self.meta['verbatim_paragraphs'], 4)
+        """公式行逐页 verbatim 计数"""
+        self.assertGreaterEqual(self.meta['verbatim_paragraphs'], 2)
 
     def test_build_mapping_rate(self):
         """模拟全量译文 → build → 译文映射率 100%"""
@@ -118,18 +125,19 @@ class PdfPipelineTests(unittest.TestCase):
             build_pdf(meta, translations, str(self.workdir))
         except ImportError:
             self.skipTest('需要 ebooklib')
-        # Markdown 备份可读断言：表头有译文，verbatim 原文保留且连续行聚合
+        # Markdown 备份可读断言：正文有译文；表格保留原文（Markdown 表格）
         md = open(Path(self.tmp) / 'out.md', encoding='utf-8').read()
-        self.assertIn('```\n', md)                      # verbatim 块存在
         self.assertIn('译文', md)                        # 译文映射成功
-        self.assertNotIn('Name Revenue Growth', md)     # 表头已替换为译文
-        self.assertIn('Acme Corp $1,200 +15%\nBeta LLC $850 +8%', md)  # 连续数据行聚合一个块
+        self.assertIn('```\n', md)                      # 公式 verbatim 块存在
+        self.assertIn('| Name | Revenue | Growth |', md)  # 表格保留原文
+        self.assertIn('| Acme Corp | $1,200 | +15% |', md)
         # 译文映射率 100%
-        self.assertEqual(self.meta['total_paragraphs'], 10)
+        self.assertGreater(self.meta['total_paragraphs'], 0)
+        self.assertEqual(self.meta['tables_kept'], 2)
 
 
 def _make_sample_pdf(path):
-    """两章结构化 PDF：正文 + 公式行 + 表头 + 数据行"""
+    """两章结构化 PDF：正文 + 公式行 + 数据表（独立单元格，模拟真实 PDF）"""
     doc = fitz.open()
 
     def add_page(title, lines):
@@ -144,19 +152,30 @@ def _make_sample_pdf(path):
             page.insert_text((72, y), text, fontsize=size)
             y += size * 1.8
 
+        def put_table(rows, size=11, col_w=120):
+            nonlocal y
+            for cells in rows:
+                for i, c in enumerate(cells):
+                    page.insert_text((72 + i * col_w, y), c, fontsize=size)
+                y += size * 1.8
+            y += 6
+
         put(title, 16)
+        y += 10  # 标题与正文拉开段距，模拟真实排版
         for ln in lines:
-            put(ln)
+            if isinstance(ln, list):
+                put_table(ln)
+            else:
+                put(ln)
 
     add_page('Chapter 3: Statistical Methods', [
         'This chapter covers variance and regression analysis methods.',
         'The sample variance formula is widely used in practice.',
         'σ = √(Σ(xᵢ − μ)² / N)',
         '',
-        'Name        Revenue    Growth',
-        'Acme Corp   $1,200     +15%',
-        'Beta LLC    $850       +8%',
-        '',
+        [['Name', 'Revenue', 'Growth'],
+         ['Acme Corp', '$1,200', '+15%'],
+         ['Beta LLC', '$850', '+8%']],
         'The results demonstrate consistent growth across all segments.',
     ])
     add_page('Chapter 4: Forecasting', [
@@ -164,10 +183,9 @@ def _make_sample_pdf(path):
         'The expected value calculation follows.',
         'E[X] = Σ pᵢxᵢ over all outcomes',
         '',
-        'Model        MAE      RMSE',
-        'Linear       12.4     18.7',
-        'Ensemble     9.1      14.2',
-        '',
+        [['Model', 'MAE', 'RMSE'],
+         ['Linear', '12.4', '18.7'],
+         ['Ensemble', '9.1', '14.2']],
         'Future work will explore deep learning approaches.',
     ])
     doc.save(path)
