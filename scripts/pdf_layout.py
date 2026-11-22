@@ -71,6 +71,12 @@ def norm_key(text):
     return re.sub(r'\s+', '', t)
 
 
+# 装饰性页码（页眉/页脚带内整行匹配）：`· 12 ·`、`- 42 -`、`Page 12`、`12 of 200`、`12/200`
+DECOR_PAGE_RE = re.compile(
+    r'^[\s\-–—·.·|:~=*\[\]()]*\d{1,4}'
+    r'(?:\s*(?:of|/)\s*\d{1,4})?[\s\-–—·.·|:~=*\[\]()]*$', re.I)
+
+
 # ============================================================
 # span / 行 / 单元格
 # ============================================================
@@ -565,21 +571,28 @@ def classify_page(page, rows, cfg=None, body_size=10.0):
 # 页眉/页脚与内容区
 # ============================================================
 
-def detect_running_heads(doc, sample=120):
+def detect_running_heads(doc, body_size=None, sample=120):
     """跨页重复的页眉/页脚（数字归一化后比对）→ (top_set, bottom_set)
 
-    只看每页首/末两行，阈值取抽样页数的 25%（至少 2 页）。
+    只看每页首/末各 4 行，阈值取抽样页数的 25%（至少 2 页）。
+    body_size 给定时跳过明显大于正文的行（章节大标题不算页眉）。
     """
     n = doc.page_count
     step = max(1, n // sample)
     top, bot = {}, {}
     sampled = 0
+
+    def _big(row):
+        return body_size is not None and median(s.size for s in row) > body_size * 1.15
+
     for pno in range(0, n, step):
         rows = clean_rows(doc[pno])
         h = doc[pno].rect.height
         # 只采样真正的页眉/页脚带，避免把正文首行（如公司抬头）误判成页眉
-        top_texts = [row_text(r) for r in rows if r[0].y0 < h * 0.12 and row_text(r)][:2]
-        bot_texts = [row_text(r) for r in rows if r[0].y0 > h * 0.88 and row_text(r)][-2:]
+        top_texts = [row_text(r) for r in rows if r[0].y0 < h * 0.12 and row_text(r)
+                     and not _big(r)][:4]
+        bot_texts = [row_text(r) for r in rows if r[0].y0 > h * 0.88 and row_text(r)
+                     and not _big(r)][-4:]
         for t in top_texts:
             top[norm_key(t)] = top.get(norm_key(t), 0) + 1
         for t in bot_texts:
@@ -592,18 +605,91 @@ def detect_running_heads(doc, sample=120):
             {k for k, c in bot.items() if c >= thresh})
 
 
-def drop_running_heads(rows, headers, footers, page_height=None):
-    """剔除命中页眉/页脚黑名单的首尾行（仅限页眉带/页脚带，正文首行不误伤）"""
+def detect_band_lines(doc, body_size, sample=120, band=0.12):
+    """位置型页眉/页脚固定线：文本可每章变化但 y 固定（如章名页眉）→ (top_ys, bot_ys)
+
+    与 detect_running_heads 互补：跨页重复检测抓「文本重复」，本函数抓「位置重复」。
+    判据（全部满足才算可靠页眉/页脚线，防误删正文首行）：
+      - 行落在页面 12% 边带内
+      - 该 y 线（3pt 桶）覆盖 ≥ 50% 抽样页（正文行位置随段落流动，聚不成桶）
+      - 线上平均字号 ≤ 正文字号 * 0.98（页眉页脚字号不大于正文；
+        正文首行 y 虽固定但字号 = 正文 → 被此条排除）
+    返回各条固定线的 y0 中位数列表，无可靠线为空列表。
+    """
+    n = doc.page_count
+    step = max(1, n // sample)
+    tops, bots = {}, {}   # 3pt 桶 key -> [(y0, 行字号中位数), ...]
+    sampled = 0
+    for pno in range(0, n, step):
+        page = doc[pno]
+        h = page.rect.height
+        rows = clean_rows(page)
+        for r in [r for r in rows if r[0].y0 < h * band][:4]:
+            tops.setdefault(round(r[0].y0 / 3.0), []).append(
+                (r[0].y0, median(s.size for s in r)))
+        for r in [r for r in rows if r[-1].y1 > h * (1 - band)][-4:]:
+            bots.setdefault(round(r[0].y0 / 3.0), []).append(
+                (r[0].y0, median(s.size for s in r)))
+        sampled += 1
+    if not sampled:
+        return [], []
+    need = max(3, int(sampled * 0.5))
+
+    def _lines(buckets):
+        ys = []
+        for items in buckets.values():
+            if len(items) < need:
+                continue
+            if median(sz for _, sz in items) > body_size * 0.98:
+                continue
+            ys.append(median(y for y, _ in items))
+        return sorted(ys)
+
+    return _lines(tops), _lines(bots)
+
+
+def drop_running_heads(rows, headers, footers, page_height=None,
+                       band_top=None, band_bot=None):
+    """剔除页眉/页脚行（仅限页首/页尾边带，正文首行不误伤）：
+
+    1) 跨页重复黑名单：带内首/末行**连续**剔除（支持两行页眉：书名 + 章名）
+    2) 位置型固定线：y 落在检测线 ±4pt 内（每章不同的章名页眉，文本抓不到时兜底）
+    3) 装饰性页码：带内 `· 12 ·` / `Page 3 of 60` 等（黑名单采样不足时兜底）
+    band_top / band_bot 传 detect_band_lines() 返回的 y 线列表。
+    """
     if not rows:
         return rows
     out = list(rows)
     h = page_height or 0
-    top_y = out[0][0].y0 if out else 0
-    bot_y = out[-1][0].y0 if out else 0
-    if headers and out and (not h or top_y < h * 0.15) and norm_key(row_text(out[0])) in headers:
-        out = out[1:]
-    if footers and out and (not h or bot_y > h * 0.85) and norm_key(row_text(out[-1])) in footers:
-        out = out[:-1]
+    # 1) 黑名单：从首行 / 末行起连续剔除带内命中行
+    while out:
+        if h and out[0][0].y0 >= h * 0.15:
+            break
+        if norm_key(row_text(out[0])) not in headers:
+            break
+        out.pop(0)
+    while out:
+        if h and out[-1][0].y0 <= h * 0.85:
+            break
+        if norm_key(row_text(out[-1])) not in footers:
+            break
+        out.pop()
+    # 2) 位置型固定线
+    for line in (band_top or []):
+        while out and abs(out[0][0].y0 - line) <= 4.0:
+            out.pop(0)
+    for line in (band_bot or []):
+        while out and abs(out[-1][0].y0 - line) <= 4.0:
+            out.pop()
+    # 3) 装饰性页码行（行短才删，防误伤正文）
+    if out and (not h or out[0][0].y0 < h * 0.15):
+        t = row_text(out[0])
+        if len(t) <= 40 and DECOR_PAGE_RE.match(t):
+            out.pop(0)
+    if out and (not h or out[-1][0].y0 > h * 0.85):
+        t = row_text(out[-1])
+        if len(t) <= 40 and DECOR_PAGE_RE.match(t):
+            out.pop()
     return out
 
 

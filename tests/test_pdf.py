@@ -5,6 +5,7 @@
 运行：python3 tests/test_pdf.py
 """
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -172,6 +173,95 @@ class TableImageModeTests(unittest.TestCase):
         self.assertEqual(self.meta['figure_pages'], 2)
 
 
+@unittest.skipUnless(HAS_FITZ, "需要 pymupdf")
+class RunningHeadTests(unittest.TestCase):
+    """页眉/页脚剔除：两行页眉 / 每章不同章名页眉（位置线） / 装饰页码 / 正文不误伤"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='bc_pdf_head_')
+        cls.pdf_path = str(Path(cls.tmp) / 'book.pdf')
+        cls.workdir = Path(cls.tmp) / 'work'
+        _make_header_pdf(cls.pdf_path)
+        cls.doc = fitz.open(cls.pdf_path)
+        from pdf_layout import (clean_rows, detect_running_heads,
+                                detect_band_lines, drop_running_heads)
+        from pdf_extract import detect_body_size
+        cls.body = detect_body_size(cls.doc)
+        cls.headers, cls.footers = detect_running_heads(cls.doc, cls.body)
+        cls.band_top, cls.band_bot = detect_band_lines(cls.doc, cls.body)
+        cls.mod = {
+            'clean_rows': clean_rows,
+            'drop': drop_running_heads,
+            'row_text': __import__('pdf_layout').row_text,
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.doc.close()
+
+    def _kept_texts(self, pno):
+        rows = self.mod['clean_rows'](self.doc[pno])
+        kept = self.mod['drop'](rows, self.headers, self.footers,
+                                self.doc[pno].rect.height,
+                                band_top=self.band_top,
+                                band_bot=self.band_bot)
+        return [self.mod['row_text'](r) for r in kept]
+
+    def test_book_title_header_in_blacklist(self):
+        """每页重复的书名页眉 → 黑名单命中"""
+        self.assertIn('samplebook', self.headers)
+
+    def test_decorated_pagenum_in_blacklist(self):
+        """装饰页码（数字变化）数字归一化后 → 黑名单命中"""
+        self.assertEqual(len(self.footers), 1)
+        k = next(iter(self.footers))
+        self.assertIn('#', k)
+        self.assertNotIn('voyage', k)
+
+    def test_varying_section_header_not_in_blacklist(self):
+        """每章不同的章名页眉（纯文字区分）不进黑名单（由位置线兜底）"""
+        self.assertFalse(any('atlantic' in k or 'pacific' in k for k in self.headers))
+
+    def test_band_lines_found_for_header_and_footer(self):
+        """位置线：两行页眉 + 页脚都应检出固定 y 线"""
+        self.assertEqual(len(self.band_top), 2)   # 书名行 + 章名行
+        self.assertEqual(len(self.band_bot), 1)   # 装饰页码行
+        self.assertTrue(all(y < 842 * 0.15 for y in self.band_top))
+        self.assertTrue(all(y > 842 * 0.85 for y in self.band_bot))
+
+    def test_all_running_heads_removed(self):
+        """逐页剔除后无任何页眉/页脚文本残留（含整行只有数字/符号的页码）"""
+        for pno in range(self.doc.page_count):
+            for t in self._kept_texts(pno):
+                self.assertNotIn('SAMPLE BOOK', t)
+                self.assertNotIn('Voyage', t)
+                self.assertNotRegex(t, r'^\W*\d{1,2}\W*$')
+
+    def test_body_and_titles_not_damaged(self):
+        """正文与章首页大标题不被误删"""
+        joined = ' '.join(t for pno in range(self.doc.page_count)
+                          for t in self._kept_texts(pno))
+        self.assertIn('uncharted waters', joined)
+        self.assertIn('PART ONE', joined)
+        self.assertIn('PART TWO', joined)
+
+    def test_e2e_paragraphs_no_running_heads(self):
+        """端到端：extract 后翻译流无页眉页脚内容"""
+        from pdf_extract import extract_pdf
+        meta = extract_pdf(
+            input_path=self.pdf_path, workdir=str(self.workdir),
+            chapters_mode='auto', translate_type='chinese_only')
+        paras = json.load(open(self.workdir / 'paragraphs.json', encoding='utf-8'))['paragraphs']
+        joined = ' '.join(paras)
+        self.assertNotIn('SAMPLE BOOK', joined)
+        self.assertNotIn('Voyage', joined)
+        self.assertFalse(any(re.match(r'^\W*\d{1,2}\W*$', p) for p in paras),
+                         f'页码残留: {paras}')
+        self.assertIn('uncharted waters', joined)
+        self.assertEqual(meta['total_paragraphs'], len(paras))
+
+
 def _make_sample_pdf(path):
     """两章结构化 PDF：正文 + 公式行 + 数据表（独立单元格，模拟真实 PDF）"""
     doc = fitz.open()
@@ -224,6 +314,38 @@ def _make_sample_pdf(path):
          ['Ensemble', '9.1', '14.2']],
         'Future work will explore deep learning approaches.',
     ])
+    doc.save(path)
+    doc.close()
+
+
+def _make_header_pdf(path, pages=6):
+    """带页眉/页脚的结构化 PDF（页眉页脚剔除回归用）：
+
+    - 两行页眉：书名（每页重复）+ 章名（每页不同，跨页重复检测抓不到）
+    - 装饰页码页脚：`— 10 —` 格式
+    - 章首页大标题字号大且带外（验证不进黑名单、不被误删）
+    - 正文首行 y=90 在 12% 边带内但字号 = 正文（验证位置线不误删）
+    """
+    doc = fitz.open()
+    section_names = ['The Atlantic Leg', 'The Pacific Leg', 'The Southern Route',
+                     'The Northern Route', 'The Homeward Passage', 'The Final Entries']
+    body_sents = ['The voyage continued through uncharted waters for many weeks.',
+                  'Navigation depended on careful observation of the stars above.',
+                  'Supplies were rationed carefully to sustain the entire crew.',
+                  'Storms tested the resolve of everyone aboard the vessel.']
+    for i in range(pages):
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((72, 40), 'SAMPLE BOOK', fontsize=9)
+        page.insert_text((72, 56), f'Voyage Log: {section_names[i]}', fontsize=9)
+        page.insert_text((72, 800), f'— {i + 10} —', fontsize=9)
+        y = 90
+        if i in (0, 3):  # 章首页大标题：字号大、y=130 带外
+            page.insert_text((72, 130),
+                             'PART ONE' if i == 0 else 'PART TWO', fontsize=18)
+            y = 170
+        for j in range(4):
+            page.insert_text((72, y), body_sents[(i + j) % 4], fontsize=11)
+            y += 20
     doc.save(path)
     doc.close()
 

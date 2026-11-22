@@ -1,6 +1,6 @@
 ---
 name: bookcraft
-version: 1.5.0
+version: 1.5.1
 display_name: "BookCraft 电子书双语翻译"
 display_name_en: "BookCraft"
 description_zh: "BookCraft 是一个英文电子书翻译工具。\n- 支持 EPUB、Markdown、PDF（含扫描版）一键翻译成中英对照，或仅中文格式。\n- 翻译前预检：时间/token 消耗/输出文件预估，一次确认后自动跑完。\n- 表格逐格翻译、公式保护、术语表统一译名；扫描页识图翻译。"

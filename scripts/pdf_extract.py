@@ -40,8 +40,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 from pdf_layout import (  # noqa: E402
     Span, clean_rows, cluster_rows, row_text, row_cells, cell_text,
     is_slug, is_numeric, split_paragraphs, classify_page, build_grid,
-    numeric_columns, detect_running_heads, drop_running_heads,
-    find_toc_page, locate_chapters, render_page_png, content_vband,
+    numeric_columns, detect_running_heads, detect_band_lines,
+    drop_running_heads, find_toc_page, locate_chapters,
+    render_page_png, content_vband,
 )
 
 PHONE_RE = re.compile(r'[TtF]:\s*\+\d+|tel[:.].{0,20}\d{6,}|fax[:.].{0,20}\d{6,}', re.I)
@@ -331,7 +332,15 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
         (workdir / sub).mkdir(parents=True, exist_ok=True)
 
     body_size = detect_body_size(doc)
-    headers, footers = detect_running_heads(doc)
+    headers, footers = detect_running_heads(doc, body_size)
+    band_top, band_bot = detect_band_lines(doc, body_size)
+    if band_top or band_bot:
+        parts = []
+        if band_top:
+            parts.append(f"顶部 {', '.join(f'{y:.0f}pt' for y in band_top)}")
+        if band_bot:
+            parts.append(f"底部 {', '.join(f'{y:.0f}pt' for y in band_bot)}")
+        print(f"页眉/页脚固定线：{'；'.join(parts)}（带内整行剔除）", file=sys.stderr)
 
     # ---------- 1. 章节定位 ----------
     titles, toc_page = {}, None
@@ -403,7 +412,8 @@ def extract_pdf(input_path: str, workdir: str, chapters_mode: str = 'auto',
     img_count = 0
     for pno in range(doc.page_count):
         rows = clean_rows(doc[pno])
-        rows = drop_running_heads(rows, headers, footers, doc[pno].rect.height)
+        rows = drop_running_heads(rows, headers, footers, doc[pno].rect.height,
+                                  band_top=band_top, band_bot=band_bot)
         page_rows[pno] = rows
         chars = sum(len(s.text) for r in rows for s in r)
         if chars < scan_min_chars:
