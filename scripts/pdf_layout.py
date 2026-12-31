@@ -220,7 +220,7 @@ def row_text(row):
 def group_paragraphs(rows, body_size=10.0):
     """行 → 段落边界（首行缩进 / 行距突增 / 加粗标题行）
 
-    年报正文段落首行缩进 2em（约 20pt），续行齐左；行内行距约 12pt，
+    正文段落首行缩进 2em（约 20pt），续行齐左；行内行距约 12pt，
     段间距明显更大。加粗短行视为标题，前后自成段落。
     """
     if not rows:

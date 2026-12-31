@@ -194,7 +194,7 @@ def is_verbatim(text):
 
 
 def page_body_size(rows, default=10.0):
-    """页面正文字号（按字符量加权的众数）：不同章节可有不同字号（如致股东信 9.3pt）"""
+    """页面正文字号（按字符量加权的众数）：不同章节可有不同字号"""
     c = Counter()
     for r in rows:
         for s in r:

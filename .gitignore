@@ -26,5 +26,6 @@ tests/make_samples.py
 tests/samples/*.epub
 tests/samples/*.pdf
 
-# 本地平台素材（WorkBuddy 头像等，自行管理不上传）
+# 本地平台素材（平台头像等，自行管理不上传）
 assets/
+dist/
